@@ -1,0 +1,7 @@
+*
+!/.gitignore
+!/bot.py
+!/prepare_data.py
+!/README.md
+!/amvera.yml
+!/requirements.txt
