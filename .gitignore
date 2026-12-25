@@ -1,7 +1,29 @@
-*
-!/.gitignore
-!/bot.py
-!/prepare_data.py
-!/README.md
-!/amvera.yml
-!/requirements.txt
+# Private game data and credentials
+data/
+backups/
+*.sqlite*
+*.db*
+*.sql
+*.json
+*.log
+*.txt
+!requirements.txt
+.env*
+*.env
+*.pem
+*.key
+*token*
+*secret*
+*.command
+*.zip
+*.tar*
+*.bak
+
+# Local Python and editor files
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+.idea/
+.vscode/
