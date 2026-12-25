@@ -54,6 +54,7 @@ def reply(db,m):
     if row and matches(row[1],m['from'].get('username')):return row[0]
     return 'Проверь аккаунт и личное приглашение.'
 def prepare(db):
+    db.execute('CREATE TABLE IF NOT EXISTS album_parts(uid INTEGER,album TEXT,mid INTEGER,stamp REAL,part TEXT,PRIMARY KEY(uid,album,mid))')
     with db:
         db.execute('CREATE TEMP TABLE IF NOT EXISTS verified(uid INTEGER PRIMARY KEY,name TEXT UNIQUE)')
         db.execute('CREATE TABLE IF NOT EXISTS calls(code TEXT PRIMARY KEY, asker INTEGER, subject TEXT, until INTEGER)')
@@ -77,6 +78,37 @@ def diagnostic(event):
     try:
         with (base/'status.log').open('a',encoding='utf8') as out:print(entry,file=out)
     except OSError:pass
+
+def queue_album(db,m):
+    uid=m.get('from',{}).get('id')
+    if not uid or m.get('chat',{}).get('type')!='private' or m['chat']['id']!=uid:
+        return
+    part=dict(username=m['from'].get('username'),parent=m.get('reply_to_message',{}).get('message_id'),
+              photo=m['photo'][-1]['file_id'] if m.get('photo') else None,caption=m.get('caption',''))
+    db.execute('INSERT OR IGNORE INTO album_parts VALUES(?,?,?,?,?)',
+               (uid,m['media_group_id'],m['message_id'],time.time(),json.dumps(part)))
+
+def flush_albums(db,api):
+    # Telegram has no end-of-album event. Wait for a quiet polling interval.
+    ready=db.execute('SELECT uid,album FROM album_parts GROUP BY uid,album HAVING max(stamp)<=?',
+                     (time.time()-1.5,)).fetchall()
+    for uid,album in ready:
+        parts=[json.loads(r[0]) for r in db.execute(
+            'SELECT part FROM album_parts WHERE uid=? AND album=? ORDER BY mid',(uid,album))]
+        parents={p['parent'] for p in parts if p['parent']}
+        try:
+            if len(parents)!=1 or len(parts)>10 or not all(p['photo'] for p in parts):
+                api('sendMessage',chat_id=uid,text='Альбом не отправлен. Ответь на один запрос группой до 10 фотографий.')
+                continue
+            message={'from':dict(id=uid,username=parts[0]['username']), 'chat':dict(id=uid,type='private'),
+                     'reply_to_message':dict(message_id=parents.pop()),'photos':parts}
+            dispatch(db,{'message':message},api)
+        except (OSError,ValueError,KeyError,http.client.HTTPException) as exc:
+            diagnostic('Не удалось подтвердить доставку альбома '+type(exc).__name__)
+            api('sendMessage',chat_id=uid,text='Не удалось подтвердить доставку альбома.')
+        finally:
+            with db:
+                db.execute('DELETE FROM album_parts WHERE uid=? AND album=?',(uid,album))
 
 def dispatch(db,u,api):
     cb=u.get('callback_query',{})
@@ -167,23 +199,29 @@ def dispatch(db,u,api):
         return send(uid,ans,reply_markup={'inline_keyboard':[[button('📸 Запросить улики','collect')]]})
     if uid not in guests.values():return send(uid,'Открой личное приглашение от организатора.')
     if text in ('/menu','/photo','/help'):return menu()
-    album=m.get('media_group_id')
     parent=m.get('reply_to_message',{}).get('message_id')
-    if not parent and not album:
+    if not parent:
         if text:return menu()
         return send(uid,'Ничего не отправлено. Нажми «Ответить» на нужном запросе.')
-    if parent:
-        link=db.execute('SELECT code FROM inbox WHERE uid=? AND msg=?',(uid,parent)).fetchone()
-    else:
-        link=db.execute('SELECT code FROM groups_map WHERE uid=? AND album=? AND until>?',(uid,album,now)).fetchone()
+    link=db.execute('SELECT code FROM inbox WHERE uid=? AND msg=?',(uid,parent)).fetchone()
     row=link and db.execute('SELECT asker,subject FROM calls WHERE code=? AND until>?',(link[0],now)).fetchone()
     if not row or not link[0].startswith('case2_') or not valid(*row) or uid in (row[0],guests[row[1]]):return send(uid,'Не отправлено. Ответь на действующий запрос в течение суток.')
     to,subject=row
-    if album:
-        with db:db.execute('INSERT OR REPLACE INTO groups_map VALUES(?,?,?,?)',(uid,album,link[0],now+600))
     title='💌 Улика • '+subject
     try:
-        if m.get('photo'):
+        if m.get('photos'):
+            media=[dict(type='photo',media=p['photo'],caption=p['caption']) for p in m['photos']]
+            first=media[0]
+            combined=(title+'\n'+first['caption']).rstrip()
+            if len(combined.encode('utf-16-le'))<=2048:
+                first['caption']=combined
+            else:
+                send(to,title)
+            if len(media)==1:
+                api('sendPhoto',chat_id=to,photo=first['media'],caption=first['caption'],protect_content=True)
+            else:
+                api('sendMediaGroup',chat_id=to,media=media,protect_content=True)
+        elif m.get('photo'):
             caption=m.get('caption','')
             if len((title+'\n'+caption).encode('utf-16-le'))>2048:
                 send(to,title)
@@ -199,7 +237,9 @@ def dispatch(db,u,api):
     except urllib.error.HTTPError as ex:
         if ex.code in (400,403):return send(uid,'Не удалось доставить ответ.')
         raise
-    if not album or parent:return send(uid,'Улика доставлена без имени отправителя.')
+    if m.get('photos'):
+        return send(uid,f"Доставлено фото: {len(media)}. Имя отправителя скрыто.")
+    return send(uid,'Улика доставлена без имени отправителя.')
 
 def main():
     key=os.environ.get('TELEGRAM_BOT_TOKEN','').strip()
@@ -247,15 +287,22 @@ def main():
     while True:
         try:
             with db:cleanup(db)
-            for u in api('getUpdates',offset=off,timeout=10,allowed_updates=['message','callback_query']):
+            pending=db.execute('SELECT 1 FROM album_parts LIMIT 1').fetchone()
+            updates=api('getUpdates',offset=off,timeout=1 if pending else 10,allowed_updates=['message','callback_query'])
+            for u in updates:
                 with db:
                     fresh=db.execute('INSERT OR IGNORE INTO processed VALUES(?,?)',(u['update_id'],int(time.time())+172800)).rowcount
+                    if fresh and u.get('message',{}).get('media_group_id'):
+                        queue_album(db,u['message'])
+                        fresh=False
                 if fresh:
                     try:dispatch(db,u,api)
                     except urllib.error.HTTPError as err:
                         diagnostic('Ошибка доставки HTTP '+str(err.code))
                 off=int(u['update_id'])+1
                 db.execute('pragma user_version='+str(off))
+            if len(updates)<100:
+                flush_albums(db,api)
         except urllib.error.HTTPError as e:
             diagnostic('Ошибка Telegram HTTP '+str(e.code))
             if e.code in (401,409):return
