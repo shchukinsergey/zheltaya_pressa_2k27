@@ -241,6 +241,48 @@ def dispatch(db,u,api):
         return send(uid,f"Доставлено фото: {len(media)}. Имя отправителя скрыто.")
     return send(uid,'Улика доставлена без имени отправителя.')
 
+def adjust_round(db):
+    import hashlib
+    rows=db.execute('SELECT name,target,ticket,uid FROM guests').fetchall()
+    removed=[r for r in rows if hashlib.sha256(r[2].encode()).hexdigest()=='fa944571641dfb4dcb8ce4a66e26f119cbecf7dbb9d1f56ebec5507dbd2e0f65']
+    if not removed or len(rows)!=11:
+        return
+    name,target,_,old_uid=removed[0]
+    player,= [r for r in rows if r[1]==name]
+    if player[0]==target or not player[3]:
+        raise RuntimeError('Проверь замену')
+    saved=sqlite3.connect(base/'before_round_10.sqlite')
+    db.backup(saved)
+    saved.close()
+    with db:
+        db.execute('CREATE TABLE IF NOT EXISTS round_notice(uid INTEGER PRIMARY KEY, state TEXT)')
+        db.execute('DELETE FROM guests WHERE name=?',(name,))
+        db.execute('DELETE FROM participant_handles WHERE name=?',(name,))
+        db.execute('UPDATE guests SET target=? WHERE target=?',(target,name))
+        pairs=dict(db.execute('SELECT name,target FROM guests'))
+        if len(pairs)!=10 or set(pairs)!=set(pairs.values()) or any(n==v for n,v in pairs.items()):
+            raise RuntimeError('Ошибка проверки жеребьёвки')
+        db.execute('DELETE FROM calls WHERE subject=? OR asker=?',(name,old_uid))
+        db.execute('DELETE FROM inbox WHERE uid=? OR code NOT IN (SELECT code FROM calls)',(old_uid,))
+        db.execute('INSERT INTO round_notice VALUES(?,"pending")',(player[3],))
+    HANDLES.pop(name,None)
+    diagnostic('Жеребьёвка проверена: 10 участников, 1 замена')
+
+def notify_change(db,api):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='round_notice'").fetchone():return
+    row=db.execute("SELECT uid,target FROM round_notice JOIN guests USING(uid) JOIN verified USING(uid,name) WHERE state='pending'").fetchone()
+    if not row:return
+    uid,target=row
+    with db:
+        if not db.execute("UPDATE round_notice SET state='sending' WHERE uid=? AND state='pending'",(uid,)).rowcount:return
+    try:
+        result=api('sendMessage',chat_id=uid,text='Жеребьёвка изменилась. Теперь твоя презентация про другого участника. Новое имя — '+target+'.',protect_content=True)
+        if result.get('message_id'):
+            with db:db.execute("UPDATE round_notice SET state='sent' WHERE uid=?",(uid,))
+            diagnostic('Новое имя доставлено одному участнику')
+    except (OSError,ValueError,KeyError,http.client.HTTPException):
+        diagnostic('Нет подтверждения доставки нового имени')
+
 def main():
     key=os.environ.get('TELEGRAM_BOT_TOKEN','').strip()
     db=load_game()
@@ -277,7 +319,9 @@ def main():
     if user.lower()!=db.execute('SELECT bot_name FROM bot_settings').fetchone()[0].lower():
         raise SystemExit("Это токен другого бота")
     prepare(db)
+    adjust_round(db)
     verify_existing(db,api)
+    notify_change(db,api)
     rows=db.execute('SELECT name,ticket FROM guests ORDER BY rowid').fetchall()
     links=base/'Приглашения.txt'
     links.write_text('\n\n'.join(n+'\nhttps://t.me/'+user+'?start='+k for n,k in rows),encoding='utf8')
