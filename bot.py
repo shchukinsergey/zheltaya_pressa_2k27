@@ -54,6 +54,7 @@ def reply(db,m):
     if row and matches(row[1],m['from'].get('username')):return row[0]
     return 'Проверь аккаунт и личное приглашение.'
 def prepare(db):
+    stage_tables(db)
     db.execute('CREATE TABLE IF NOT EXISTS album_parts(uid INTEGER,album TEXT,mid INTEGER,stamp REAL,part TEXT,PRIMARY KEY(uid,album,mid))')
     with db:
         db.execute('CREATE TEMP TABLE IF NOT EXISTS verified(uid INTEGER PRIMARY KEY,name TEXT UNIQUE)')
@@ -110,6 +111,179 @@ def flush_albums(db,api):
             with db:
                 db.execute('DELETE FROM album_parts WHERE uid=? AND album=?',(uid,album))
 
+CATEGORIES=('🕵️ Верю каждому слову','😂 Самое смешное','🤯 Самая ебанутая теория')
+HINTS=('Насколько убедительно доказана теория?', 'Насколько сильно ты смеялся или смеялась?',
+       'Насколько безумно и при этом ловко связаны улики? 5 — как вообще можно было это связать?!')
+
+def stage_tables(db):
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS stage_revision(revision INTEGER);
+    INSERT INTO stage_revision SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM stage_revision);
+    CREATE TABLE IF NOT EXISTS late(uid INTEGER PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS lineup(pos INTEGER PRIMARY KEY, speaker INTEGER UNIQUE);
+    CREATE TABLE IF NOT EXISTS stage_state(id INTEGER PRIMARY KEY CHECK(id=1), current INTEGER);
+    INSERT OR IGNORE INTO stage_state VALUES(1,0);
+    CREATE TABLE IF NOT EXISTS ratings(pos INTEGER,voter INTEGER,scores TEXT,PRIMARY KEY(pos,voter));
+    CREATE TABLE IF NOT EXISTS totals(pos INTEGER PRIMARY KEY,n INTEGER,a INTEGER,b INTEGER,c INTEGER);
+    """)
+
+def stage(db,api,m,uid,cb,send,ack,button):
+    command=(m.get('text') or '').split('@')[0].strip()
+    data=cb.get('data','')
+    if not (data.startswith('show:') if cb else command in ('/stage','/vote','/results')):
+        return False
+    def tell(text):
+        if cb:ack(text)
+        else:send(uid,text)
+        return True
+    people=dict(db.execute('SELECT uid,name FROM guests'))
+    try:
+        roles=json.loads((base/'stage.json').read_text(encoding='utf8'))
+        by_handle={HANDLES[n].lower():u for u,n in people.items()}
+        admin=by_handle[roles['host'].lower()]
+    except (OSError,ValueError,KeyError,AttributeError,TypeError):
+        return tell('Проверь настройки очереди.')
+    if uid not in people:return tell('Только для участников игры.')
+    active={r[0] for r in db.execute('SELECT uid FROM verified')}
+    current=db.execute('SELECT current FROM stage_state').fetchone()[0]
+    queue=[r[0] for r in db.execute('SELECT speaker FROM lineup ORDER BY pos')]
+    if queue and set(queue)!=set(people):return tell('Изменился состав игры. Проверь очередь.')
+    if current==0 and uid==admin and (data.startswith('show:late:') or data in ('show:edit','show:build') or (not queue and command=='/stage' and not cb)):
+        if len(people)!=10 or None in people:
+            return tell('Для очереди нужны все 10 подключённых участников.')
+        ids=sorted(people,key=people.get)
+        if data and (data.startswith('show:late:') or data=='show:edit'):
+            with db:
+                db.execute('DELETE FROM lineup')
+                db.execute('UPDATE stage_revision SET revision=revision+1')
+                if data.startswith('show:late:'):
+                    index=data.split(':')[-1]
+                    if index not in map(str,range(len(ids))):return tell('Открой /stage')
+                    selected=ids[int(index)]
+                    if not db.execute('DELETE FROM late WHERE uid=?',(selected,)).rowcount:
+                        db.execute('INSERT INTO late VALUES(?)',(selected,))
+            queue=[]
+        late={r[0] for r in db.execute('SELECT uid FROM late')}
+        if data!='show:build':
+            rows=[button(('✅ ' if u in late else '▫️ ')+people[u],f'show:late:{i}') for i,u in enumerate(ids)]
+            markup={'inline_keyboard':[rows[i:i+2] for i in range(0,len(rows),2)]+[[button('🎲 Составить очередь','show:build')]]}
+            prompt='Кто опоздает? Отметь имена. Повторное нажатие снимает отметку. Если все на месте, сразу составь очередь. Уведомления пока не отправятся.'
+            if cb:
+                ack('Выбор опоздавших')
+                api('editMessageText',chat_id=uid,message_id=m['message_id'],text=prompt,reply_markup=markup)
+            else:send(uid,prompt,reply_markup=markup)
+            return True
+        if not queue:
+            delayed={u for u,n in db.execute('SELECT uid,target FROM guests') if n in {people[v] for v in late}}
+            queue=ids[:]
+            secrets.SystemRandom().shuffle(queue)
+            queue.sort(key=lambda u:2 if u in late else 1 if u in delayed else 0)
+            with db:db.executemany('INSERT INTO lineup VALUES(?,?)',enumerate(queue,1))
+    count=len(queue)
+    revision=db.execute('SELECT revision FROM stage_revision').fetchone()[0]
+    live=0<current<=count
+    speaker=queue[current-1] if live else None
+    def kb(rows):return {'inline_keyboard':rows}
+    def panel(note=''):
+        lines=['🎤 Очередь выступлений']
+        for i,u in enumerate(queue,1):
+            lines.append(('🎙 ' if i==current else '✓ ' if i<current else '')+f'{i}. {people[u]}')
+        if live:
+            n=db.execute('SELECT count(*) FROM ratings WHERE pos=? AND length(scores)=3',(current,)).fetchone()[0]
+            lines.append(f'\nГотовых оценок — {n} из {count-1}. При переходе голосование закроется.')
+        if note:lines.append(note)
+        rows=[]
+        if current<count:
+            rows.append([button('▶️ '+('Начать' if not current else 'Дальше')+' · '+people[queue[current]],f'show:next:{current}:{revision}')])
+        elif live:rows.append([button('🏁 Завершить и подвести итоги',f'show:next:{current}:{revision}')])
+        else:rows.append([button('🏆 Итоги','show:results')])
+        if not current:rows.append([button('Изменить опоздавших','show:edit')])
+        if live:rows.append([button('↻ Проверить число голосов','show:refresh')])
+        send(uid,'\n'.join(lines),reply_markup=kb(rows))
+    def scores(v):
+        row=db.execute('SELECT scores FROM ratings WHERE pos=? AND voter=?',(current,v)).fetchone()
+        return row[0] if row else ''
+    def ballot(v,edit=False):
+        s=scores(v)
+        text=f'🎤 {current}/{count} · Выступает {people[speaker]}\n\n'
+        rows=[]
+        if len(s)<3:
+            text+='Оцени выступление по трём критериям. 1 — минимум, 5 — максимум.\n\n'
+            for i,category in enumerate(CATEGORIES):
+                text+=category+(' — '+s[i]+'/5' if i<len(s) else ' 👈' if i==len(s) else '')+'\n'
+            text+='\n'+HINTS[len(s)]+'\nОтветы анонимны. В зачёт идут только полные анкеты.'
+            rows=[[button(str(x),f'show:rate:{current}:{len(s)}:{x}') for x in range(1,6)]]
+        else:
+            text+='✅ Все три оценки приняты!\n'+'\n'.join(f'{c} — {x}/5' for c,x in zip(CATEGORIES,s))
+        if edit:api('editMessageText',chat_id=v,message_id=m['message_id'],text=text,reply_markup=kb(rows))
+        else:send(v,text,reply_markup=kb(rows))
+    def results():
+        from fractions import Fraction
+        records=db.execute('SELECT * FROM totals WHERE n>0 ORDER BY pos').fetchall()
+        if not records:return tell('Полных оценок пока нет.')
+        lines=['🏆 Итоги · средняя оценка из 5']
+        for i,category in enumerate(CATEGORIES):
+            ranking=sorted(((Fraction(r[i+2],r[1]),people[queue[r[0]-1]],r[1]) for r in records),reverse=True)
+            lines.append('\n'+category)
+            for value,name,n in ranking:
+                lines.append(('🥇 ' if value==ranking[0][0] else '')+f'{name} — {float(value):.2f} ({n} голос.)')
+        if len(records)<count:lines.append('Без полных оценок — вне рейтинга.')
+        send(uid,'\n'.join(lines))
+        return True
+    if not cb and command=='/vote':
+        if not live:return tell('Сейчас голосование закрыто.')
+        if uid==speaker:return tell('Сейчас твоё выступление. За себя не голосуем.')
+        ballot(uid)
+        return True
+    if data.startswith('show:rate:'):
+        if not live or uid==speaker:return tell('Голосование недоступно.')
+        s=scores(uid)
+        if len(s)>=3:return tell('Ты уже проголосовал(а).')
+        if data not in [f'show:rate:{current}:{len(s)}:{x}' for x in range(1,6)]:
+            return tell('Карточка устарела. Нажми /vote.')
+        with db:db.execute('INSERT OR REPLACE INTO ratings VALUES(?,?,?)',(current,uid,s+data[-1]))
+        ack('Принято')
+        ballot(uid,True)
+        return True
+    if uid!=admin:return tell('Управление доступно только ведущей.')
+    if not queue:return tell('Открой /stage для создания очереди.')
+    if data=='show:results' or (not cb and command=='/results'):
+        if current<=count:return tell('Итоги откроются после последнего выступления.')
+        if cb:ack('Итоги')
+        return results()
+    if not cb or data in ('show:refresh','show:build'):
+        if cb:ack('Обновлено')
+        panel()
+        return True
+    if data!=f'show:next:{current}:{revision}' or current>count:return tell('Эта кнопка устарела. Открой /stage.')
+    if current<count and active!=set(queue):
+        verify_existing(db,api)
+        if {r[0] for r in db.execute('SELECT uid FROM verified')}!=set(queue):
+            return tell('Не все аккаунты подтверждены. Повтори переход позже.')
+    with db:
+        if live:
+            votes=[r[0] for r in db.execute('SELECT scores FROM ratings WHERE pos=? AND length(scores)=3',(current,))]
+            sums=[sum(int(s[i]) for s in votes) for i in range(3)]
+            db.execute('INSERT INTO totals VALUES(?,?,?,?,?)',(current,len(votes),*sums))
+            db.execute('DELETE FROM ratings WHERE pos=?',(current,))
+        db.execute('UPDATE stage_state SET current=current+1 WHERE id=1')
+    current+=1
+    live=current<=count
+    if not live:
+        ack('Голосование завершено')
+        return results()
+    speaker=queue[current-1]
+    ack('Выступает '+people[speaker])
+    failed=0
+    for v in queue:
+        try:
+            if v==speaker:send(v,'🎤 Твоя очередь выступать!')
+            else:ballot(v)
+        except (OSError,ValueError,KeyError,http.client.HTTPException):
+            failed+=1
+    panel(f'Не доставлено сообщений — {failed}. Для голосования есть /vote.' if failed else '')
+    return True
+
 def dispatch(db,u,api):
     cb=u.get('callback_query',{})
     m=cb.get('message') or u.get('message',{})
@@ -135,6 +309,7 @@ def dispatch(db,u,api):
         return subject in guests and assigned.get(asker)==subject and guests[subject]!=asker
     target=assigned.get(uid)
     button=lambda title,data:dict(text=title,callback_data=data)
+    if stage(db,api,m,uid,cb,send,ack,button):return
     def menu():
         if not valid(uid,target):return send(uid,'Задание недоступно. Обратись к организатору.')
         for attempt in range(2):
@@ -241,48 +416,6 @@ def dispatch(db,u,api):
         return send(uid,f"Доставлено фото: {len(media)}. Имя отправителя скрыто.")
     return send(uid,'Улика доставлена без имени отправителя.')
 
-def adjust_round(db):
-    import hashlib
-    rows=db.execute('SELECT name,target,ticket,uid FROM guests').fetchall()
-    removed=[r for r in rows if hashlib.sha256(r[2].encode()).hexdigest()=='fa944571641dfb4dcb8ce4a66e26f119cbecf7dbb9d1f56ebec5507dbd2e0f65']
-    if not removed or len(rows)!=11:
-        return
-    name,target,_,old_uid=removed[0]
-    player,= [r for r in rows if r[1]==name]
-    if player[0]==target or not player[3]:
-        raise RuntimeError('Проверь замену')
-    saved=sqlite3.connect(base/'before_round_10.sqlite')
-    db.backup(saved)
-    saved.close()
-    with db:
-        db.execute('CREATE TABLE IF NOT EXISTS round_notice(uid INTEGER PRIMARY KEY, state TEXT)')
-        db.execute('DELETE FROM guests WHERE name=?',(name,))
-        db.execute('DELETE FROM participant_handles WHERE name=?',(name,))
-        db.execute('UPDATE guests SET target=? WHERE target=?',(target,name))
-        pairs=dict(db.execute('SELECT name,target FROM guests'))
-        if len(pairs)!=10 or set(pairs)!=set(pairs.values()) or any(n==v for n,v in pairs.items()):
-            raise RuntimeError('Ошибка проверки жеребьёвки')
-        db.execute('DELETE FROM calls WHERE subject=? OR asker=?',(name,old_uid))
-        db.execute('DELETE FROM inbox WHERE uid=? OR code NOT IN (SELECT code FROM calls)',(old_uid,))
-        db.execute('INSERT INTO round_notice VALUES(?,"pending")',(player[3],))
-    HANDLES.pop(name,None)
-    diagnostic('Жеребьёвка проверена: 10 участников, 1 замена')
-
-def notify_change(db,api):
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='round_notice'").fetchone():return
-    row=db.execute("SELECT uid,target FROM round_notice JOIN guests USING(uid) JOIN verified USING(uid,name) WHERE state='pending'").fetchone()
-    if not row:return
-    uid,target=row
-    with db:
-        if not db.execute("UPDATE round_notice SET state='sending' WHERE uid=? AND state='pending'",(uid,)).rowcount:return
-    try:
-        result=api('sendMessage',chat_id=uid,text='Жеребьёвка изменилась. Теперь твоя презентация про другого участника. Новое имя — '+target+'.',protect_content=True)
-        if result.get('message_id'):
-            with db:db.execute("UPDATE round_notice SET state='sent' WHERE uid=?",(uid,))
-            diagnostic('Новое имя доставлено одному участнику')
-    except (OSError,ValueError,KeyError,http.client.HTTPException):
-        diagnostic('Нет подтверждения доставки нового имени')
-
 def main():
     key=os.environ.get('TELEGRAM_BOT_TOKEN','').strip()
     db=load_game()
@@ -319,9 +452,7 @@ def main():
     if user.lower()!=db.execute('SELECT bot_name FROM bot_settings').fetchone()[0].lower():
         raise SystemExit("Это токен другого бота")
     prepare(db)
-    adjust_round(db)
     verify_existing(db,api)
-    notify_change(db,api)
     rows=db.execute('SELECT name,ticket FROM guests ORDER BY rowid').fetchall()
     links=base/'Приглашения.txt'
     links.write_text('\n\n'.join(n+'\nhttps://t.me/'+user+'?start='+k for n,k in rows),encoding='utf8')
