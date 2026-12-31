@@ -120,6 +120,8 @@ def stage_tables(db):
     CREATE TABLE IF NOT EXISTS stage_revision(revision INTEGER);
     INSERT INTO stage_revision SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM stage_revision);
     CREATE TABLE IF NOT EXISTS late(uid INTEGER PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS vote_edit(pos INTEGER,voter INTEGER,rev INTEGER,draft TEXT,PRIMARY KEY(pos,voter));
+    CREATE TABLE IF NOT EXISTS host_panel(pos INTEGER PRIMARY KEY,msg INTEGER,note TEXT);
     CREATE TABLE IF NOT EXISTS lineup(pos INTEGER PRIMARY KEY, speaker INTEGER UNIQUE);
     CREATE TABLE IF NOT EXISTS stage_state(id INTEGER PRIMARY KEY CHECK(id=1), current INTEGER);
     INSERT OR IGNORE INTO stage_state VALUES(1,0);
@@ -184,13 +186,19 @@ def stage(db,api,m,uid,cb,send,ack,button):
     live=0<current<=count
     speaker=queue[current-1] if live else None
     def kb(rows):return {'inline_keyboard':rows}
-    def panel(note=''):
+    def panel(note='',update=False):
+        previous=db.execute('SELECT msg,note FROM host_panel WHERE pos=?',(current,)).fetchone()
+        if update and not previous:return
+        if previous:note=previous[1]
         lines=['🎤 Очередь выступлений']
         for i,u in enumerate(queue,1):
             lines.append(('🎙 ' if i==current else '✓ ' if i<current else '')+f'{i}. {people[u]}')
         if live:
             n=db.execute('SELECT count(*) FROM ratings WHERE pos=? AND length(scores)=3',(current,)).fetchone()[0]
-            lines.append(f'\nГотовых оценок — {n} из {count-1}. При переходе голосование закроется.')
+            left=count-1-n
+            lines.append(f'\n🗳 Проголосовали {n} из {count-1}')
+            if left:lines.append(f'Осталось — {left}. При переходе голосование закроется.')
+            else:lines.append('✅ Все проголосовали! '+('Можно переходить дальше.' if current<count else 'Можно подводить итоги.'))
         if note:lines.append(note)
         rows=[]
         if current<count:
@@ -199,12 +207,22 @@ def stage(db,api,m,uid,cb,send,ack,button):
         else:rows.append([button('🏆 Итоги','show:results')])
         if not current:rows.append([button('Изменить опоздавших','show:edit')])
         if live:rows.append([button('↻ Проверить число голосов','show:refresh')])
-        send(uid,'\n'.join(lines),reply_markup=kb(rows))
-    def scores(v):
+        body='\n'.join(lines)
+        if update:
+            api('editMessageText',chat_id=admin,message_id=previous[0],text=body,reply_markup=kb(rows))
+        else:
+            sent=send(admin,body,reply_markup=kb(rows))
+            if live:
+                with db:db.execute('INSERT OR REPLACE INTO host_panel VALUES(?,?,?)',(current,sent['message_id'],note))
+    def progress(v):
+        draft=db.execute('SELECT rev,draft FROM vote_edit WHERE pos=? AND voter=?',(current,v)).fetchone()
+        if draft and draft[1] is not None:return draft[1],draft[0],True
         row=db.execute('SELECT scores FROM ratings WHERE pos=? AND voter=?',(current,v)).fetchone()
-        return row[0] if row else ''
+        return row[0] if row else '',draft[0] if draft else 0,False
+    def rate_key(s,rev,x):
+        return f'show:rate:{current}:{len(s)}:{x}'+(f':{rev}' if rev else '')
     def ballot(v,edit=False):
-        s=scores(v)
+        s,rev,editing=progress(v)
         text=f'🎤 {current}/{count} · Выступает {people[speaker]}\n\n'
         rows=[]
         if len(s)<3:
@@ -212,8 +230,12 @@ def stage(db,api,m,uid,cb,send,ack,button):
             for i,category in enumerate(CATEGORIES):
                 text+=category+(' — '+s[i]+'/5' if i<len(s) else ' 👈' if i==len(s) else '')+'\n'
             text+='\n'+HINTS[len(s)]+'\nОтветы анонимны. В зачёт идут только полные анкеты.'
-            rows=[[button(str(x),f'show:rate:{current}:{len(s)}:{x}') for x in range(1,6)]]
+            rows=[[button(str(x),rate_key(s,rev,x)) for x in range(1,6)]]
+            if editing:
+                text+='\nПока не выберешь все три балла, в зачёте останутся прежние оценки.'
+                rows.append([button('Оставить прежние оценки',f'show:keep:{current}:{rev}')])
         else:
+            rows=[[button('✏️ Изменить оценки',f'show:redo:{current}:{rev}')]]
             text+='✅ Все три оценки приняты!\n'+'\n'.join(f'{c} — {x}/5' for c,x in zip(CATEGORIES,s))
         if edit:api('editMessageText',chat_id=v,message_id=m['message_id'],text=text,reply_markup=kb(rows))
         else:send(v,text,reply_markup=kb(rows))
@@ -221,12 +243,21 @@ def stage(db,api,m,uid,cb,send,ack,button):
         from fractions import Fraction
         records=db.execute('SELECT * FROM totals WHERE n>0 ORDER BY pos').fetchall()
         if not records:return tell('Полных оценок пока нет.')
-        lines=['🏆 Итоги · средняя оценка из 5']
+        overall=[(Fraction(sum(r[2:]),3*r[1]),people[queue[r[0]-1]]) for r in records]
+        best=max(score for score,_ in overall)
+        lines=['🏆 Пулитцеровская премия «Жёлтой прессы»']
+        for score,name in overall:
+            if score==best:
+                average=f'{float(score):.2f}'.replace('.',',')
+                lines.append(f'👑 {name} — {average} из 5')
+        lines.append('Средний балл по трём номинациям')
         for i,category in enumerate(CATEGORIES):
             ranking=sorted(((Fraction(r[i+2],r[1]),people[queue[r[0]-1]],r[1]) for r in records),reverse=True)
             lines.append('\n'+category)
             for value,name,n in ranking:
-                lines.append(('🥇 ' if value==ranking[0][0] else '')+f'{name} — {float(value):.2f} ({n} голос.)')
+                word='голос' if n==1 else 'голоса' if n<5 else 'голосов'
+                average=f'{float(value):.2f}'.replace('.',',')
+                lines.append(('🥇 ' if value==ranking[0][0] else '')+f'{name} — {average} ({n} {word})')
         if len(records)<count:lines.append('Без полных оценок — вне рейтинга.')
         send(uid,'\n'.join(lines))
         return True
@@ -235,15 +266,33 @@ def stage(db,api,m,uid,cb,send,ack,button):
         if uid==speaker:return tell('Сейчас твоё выступление. За себя не голосуем.')
         ballot(uid)
         return True
-    if data.startswith('show:rate:'):
+    if data.startswith(('show:rate:','show:redo:','show:keep:')):
         if not live or uid==speaker:return tell('Голосование недоступно.')
-        s=scores(uid)
-        if len(s)>=3:return tell('Ты уже проголосовал(а).')
-        if data not in [f'show:rate:{current}:{len(s)}:{x}' for x in range(1,6)]:
-            return tell('Карточка устарела. Нажми /vote.')
-        with db:db.execute('INSERT OR REPLACE INTO ratings VALUES(?,?,?)',(current,uid,s+data[-1]))
+        s,rev,editing=progress(uid)
+        stale='Карточка устарела. Нажми /vote.'
+        completed=False
+        if data==f'show:redo:{current}:{rev}' and len(s)==3:
+            with db:db.execute("INSERT OR REPLACE INTO vote_edit VALUES(?,?,?,'')",(current,uid,rev+1))
+        elif data==f'show:keep:{current}:{rev}' and editing:
+            with db:db.execute('UPDATE vote_edit SET draft=NULL WHERE pos=? AND voter=?',(current,uid))
+        else:
+            if len(s)>=3 or data not in [rate_key(s,rev,x) for x in range(1,6)]:
+                return tell(stale)
+            new=s+data.split(':')[4]
+            with db:
+                if not editing or len(new)==3:
+                    db.execute('INSERT OR REPLACE INTO ratings VALUES(?,?,?)',(current,uid,new))
+                    completed=not editing and len(new)==3
+                if editing:
+                    db.execute('UPDATE vote_edit SET draft=? WHERE pos=? AND voter=?',(None if len(new)==3 else new,current,uid))
         ack('Принято')
-        ballot(uid,True)
+        try:
+            ballot(uid,True)
+        finally:
+            if completed:
+                try:panel(update=True)
+                except (OSError,ValueError,KeyError,http.client.HTTPException):
+                    diagnostic('Счётчик доступен через /stage')
         return True
     if uid!=admin:return tell('Управление доступно только ведущей.')
     if not queue:return tell('Открой /stage для создания очереди.')
@@ -266,6 +315,8 @@ def stage(db,api,m,uid,cb,send,ack,button):
             sums=[sum(int(s[i]) for s in votes) for i in range(3)]
             db.execute('INSERT INTO totals VALUES(?,?,?,?,?)',(current,len(votes),*sums))
             db.execute('DELETE FROM ratings WHERE pos=?',(current,))
+            db.execute('DELETE FROM vote_edit WHERE pos=?',(current,))
+            db.execute('DELETE FROM host_panel WHERE pos=?',(current,))
         db.execute('UPDATE stage_state SET current=current+1 WHERE id=1')
     current+=1
     live=current<=count
